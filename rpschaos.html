@@ -555,7 +555,12 @@ button:focus-visible, input:focus-visible { outline: 3px solid var(--pink); outl
           <div class="tutorial-step"><strong>🏆 Majority points</strong><span>With 3+ players, the single most-played move earns +1 for each player who chose it. If the majority is tied, there are no majority points.</span></div>
           <div class="tutorial-step"><strong>⚡ Minority counter bonus</strong><span>A minority move earns +1 when it beats the single majority move. Example: 1 Rock vs 2 Scissors gives Rock the counter bonus.</span></div>
           <div class="tutorial-step"><strong>🐾 Vendetta Underdog Bonus</strong><span>In Vendetta Mode, an alliance with fewer players than the largest alliance earns one Underdog Bonus when at least one of its players is on the round-winning move: +1 extra Vendetta point normally, or +2 during Double Trouble. The bonus is awarded once per underdog alliance per round, no matter how many of its players share the winning move. Vendetta points are added to the alliance total and shown at the end of the game. Example: in 2 vs 3 vs 3, the 2-player alliance gets the bonus if one of its players is on the winning move.</span></div>
-          <div style="display:flex;flex-direction:column;gap:12px">
+          <div class="tutorial-step"><strong>⏳ Countdown Co-op</strong><span>In Countdown Mode, 2–8 players (including computer teammates) work together on one shared 18-tile board. Start with Rock and find Scissors, then find Paper, then Rock, repeating the chain until every tile is cleared. The whole team shares 3 moves per target; wrong tiles stay revealed for everyone, and each player can pass once per target hunt. Three hidden Jokers count as the current target without using a move. The host's 75 CP entry includes one free retry on a freshly shuffled board if the first attempt fails.</span></div>
+          <div class="tutorial-step"><strong>⚡ Team Powers</strong><span>Your assigned team is based on your previous winning-move point totals. Whichever move has earned you the most winning-move points determines your team; if you do not have a clear leader yet, you are Team Unpredictable. Your team gives you one power to use once per game.</span><ul style="margin:9px 0 0;padding-left:20px;color:var(--muted);font-size:13px;line-height:1.5"><li><b>🪨 Team Rock — Barricade:</b> protects you from negative points and point-loss effects that round.</li><li><b>📄 Team Paper — Reprint:</b> copies the highest positive points another player earns that round.</li><li><b>✂️ Team Scissors — Cut in Half:</b> automatically cuts the opponent with the most positive round points in half.</li><li><b>❓ Team Unpredictable:</b> gets one random Rock, Paper, or Scissors team power after the game starts.</li></ul>
+<div style="height:14px"></div>
+<span class="muted" style="display:block;font-size:13px">🎯 <b>Solo Mode:</b> Solo Mode has its own Solo-specific team powers.</span>
+</div>
+          <div style="display:flex;flex-direction:column;gap:12px;min-width:0">
             <div class="tutorial-step"><strong>🎲 Chaos rounds</strong><span>Special rounds can double points, turn predictions off, reverse the matchups, and finish with Winner Takes the Round.</span></div>
             <div class="tutorial-step"><strong>💠 Chaos Points</strong><span>Earn Chaos Points by completing games. Save them up and spend them on optional extras in the Game Lobby before a match begins.</span></div>
             <div class="tutorial-step">
@@ -564,10 +569,6 @@ button:focus-visible, input:focus-visible { outline: 3px solid var(--pink); outl
               <button class="btn secondary wide" id="dontShowGameGuide" style="margin-top:10px">Don’t show game rules again</button>
             </div>
           </div>
-          <div class="tutorial-step"><strong>⚡ Team Powers</strong><span>Your assigned team is based on your previous winning-move point totals. Whichever move has earned you the most winning-move points determines your team; if you do not have a clear leader yet, you are Team Unpredictable. Your team gives you one power to use once per game.</span><ul style="margin:9px 0 0;padding-left:20px;color:var(--muted);font-size:13px;line-height:1.5"><li><b>🪨 Team Rock — Barricade:</b> protects you from negative points and point-loss effects that round.</li><li><b>📄 Team Paper — Reprint:</b> copies the highest positive points another player earns that round.</li><li><b>✂️ Team Scissors — Cut in Half:</b> automatically cuts the opponent with the most positive round points in half.</li><li><b>❓ Team Unpredictable:</b> gets one random Rock, Paper, or Scissors team power after the game starts.</li></ul>
-<div style="height:14px"></div>
-<span class="muted" style="display:block;font-size:13px">🎯 <b>Solo Mode:</b> Solo Mode has its own Solo-specific team powers.</span>
-</div>
         </div>
         <button class="btn wide" id="continueToGame">Continue to game →</button>
       </div>
