@@ -6291,11 +6291,18 @@ async function refreshTeamPowerUI() {
   const BOT_HOSTED_ROOM_TARGET = 2;
 
   function isAvailableBotHostedRoom(roomData){
-    if(!roomData || roomData.status!=="lobby" || roomData.botHosted!==true) return false;
+    if(!roomData || roomData.status!=="lobby" || roomData.botHosted!==true || roomData.hostType!=="bot") return false;
     const hostPlayer=roomData.players?.[roomData.hostUid];
     const hasHumanHost=!!hostPlayer && !hostPlayer.bot;
     const soloActive=Object.values(roomData.soloMode||{}).some(v=>v===true);
     return !hasHumanHost && !soloActive;
+  }
+
+  // Rooms created before explicit host metadata was introduced are legacy
+  // rooms, not proof of a human-created room. They must not be mistaken for
+  // real public human lobbies or allowed to accumulate forever.
+  function isLegacyUnclassifiedRoom(roomData){
+    return !!roomData && roomData.hostType!=="human" && roomData.hostType!=="bot" && roomData.botHosted!==true;
   }
 
   async function createBotHostedRoom(){
@@ -6348,14 +6355,43 @@ async function refreshTeamPowerUI() {
   async function cleanupAbandonedRooms(roomDataByCode){
     const now=Date.now();
     for(const [code,roomData] of Object.entries(roomDataByCode||{})){
-      if(!roomData || roomData.status!=="lobby") continue;
-      // Empty Chaos Bot rooms are a reusable public pool, not abandoned rooms.
+      if(!roomData) continue;
+      // Empty, explicitly marked Chaos Bot rooms are a reusable public pool.
       if(isAvailableBotHostedRoom(roomData)) continue;
+
+      const legacyUnclassified=isLegacyUnclassifiedRoom(roomData);
+      if(!legacyUnclassified && roomData.status!=="lobby") continue;
+
+      // Pre-update rooms have no trustworthy host identity. Do not label them
+      // as human rooms based on an old player record. Keep one only when a
+      // current human connection or a recent human heartbeat proves it is live.
+      if(legacyUnclassified){
+        const lastHumanSeen=Number(roomData.lastHumanSeenAt||0);
+        const hasRecentHumanActivity=lastHumanSeen>0 && now-lastHumanSeen<ABANDONED_ROOM_AFTER_MS;
+        if(hasFreshHumanPresence(roomData,now) || hasRecentHumanActivity) continue;
+        try{
+          await runTransaction(ref(db,`rooms/${code}`),current=>{
+            if(!current || !isLegacyUnclassifiedRoom(current)) return;
+            if(isAvailableBotHostedRoom(current)) return;
+            const txNow=Date.now();
+            if(hasFreshHumanPresence(current,txNow)) return;
+            const latestHumanSeen=Number(current.lastHumanSeenAt||0);
+            if(latestHumanSeen>0 && txNow-latestHumanSeen<ABANDONED_ROOM_AFTER_MS) return;
+            // Legacy rooms without explicit host metadata are removed when no
+            // live human presence proves they are still in use.
+            return null;
+          },{applyLocally:false});
+        }catch(error){
+          console.warn(`Could not clean up legacy room ${code}:`,error);
+        }
+        continue;
+      }
+
       const lastHumanSeen=Number(roomData.lastHumanSeenAt||roomData.updatedAt||roomData.createdAt||0);
       if(!lastHumanSeen || now-lastHumanSeen<ABANDONED_ROOM_AFTER_MS) continue;
       try{
         await runTransaction(ref(db,`rooms/${code}`),current=>{
-          if(!current || current.status!=="lobby") return;
+          if(!current || current.status!=="lobby" || isLegacyUnclassifiedRoom(current)) return;
           if(isAvailableBotHostedRoom(current)) return;
           const txNow=Date.now();
           if(hasFreshHumanPresence(current,txNow)) return;
