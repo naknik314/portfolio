@@ -577,7 +577,7 @@ button:focus-visible, input:focus-visible { outline: 3px solid var(--pink); outl
     <section id="openRoomsScreen" class="hidden">
       <div class="panel">
         <div class="screen-title">
-          <div><div class="eyebrow">Find a game</div><h2>🚪 Open Games</h2><div class="sub">Only games with active players waiting to start are shown.</div></div>
+          <div><div class="eyebrow">Find a game</div><h2>🚪 Open Games</h2><div class="sub">Join a game hosted by another player, or take over a room hosted by Chaos Bot.</div></div>
           <button class="btn ghost" id="backFromOpenRooms">← Back</button>
         </div>
         <div id="openRooms" class="results-list" style="margin-top:12px">
@@ -1662,7 +1662,8 @@ const db = getDatabase(firebaseApp);
       const now = Date.now();
       predictionMode="optional";
       await set(ref(db, `rooms/${room}`), {
-        hostUid:user.uid, status:"lobby", round:1, predictionMode:"optional", createdAt:now, updatedAt:now,
+        hostUid:user.uid, hostType:"human", hostName:selectedUsername, botHosted:false,
+        status:"lobby", round:1, predictionMode:"optional", createdAt:now, updatedAt:now,
         players:{[user.uid]:{name:selectedUsername,host:true,bot:false,score:0,joinedAt:now}}
       });
       isHost = true;
@@ -2849,10 +2850,17 @@ const db = getDatabase(firebaseApp);
   }
 
   async function startGame() {
-    if(!isHost) return toast("Only the host can start the match.");
     if(!room) return toast("This game room is no longer active.");
-    const soloSnap=currentUser?await get(ref(db,`rooms/${room}/soloMode/${currentUser.uid}`)):null;
-    soloModeActive=Boolean(soloSnap?.exists() && soloSnap.val()===true);
+    // Use Firebase's current room data for player-count validation. The live
+    // lobby listener can be a moment behind when someone has just joined.
+    const latestRoomSnap=await get(ref(db,`rooms/${room}`));
+    if(!latestRoomSnap.exists()) return toast("This game room is no longer active.");
+    const latestRoomData=latestRoomSnap.val()||{};
+    players=Object.entries(latestRoomData.players||{}).map(([uid,p])=>playerFromFirebase(uid,p));
+    players.sort((a,b)=>Number(b.host)-Number(a.host));
+    isHost=latestRoomData.hostUid===currentUser?.uid || players.some(p=>p.uid===currentUser?.uid && p.host===true);
+    if(!isHost) return toast("Only the host can start the match.");
+    soloModeActive=Boolean(latestRoomData.soloMode?.[currentUser?.uid]===true);
     if(soloModeActive && players.length!==1) return toast("Solo Mode can only start when you are the only player.");
     if(!soloModeActive && players.length<2) return toast("You need at least 2 players. Add a computer rival, have another player join, or enable Solo Mode.");
     const countdownSnap=await get(ref(db,`rooms/${room}/countdownMode`));
@@ -6184,28 +6192,97 @@ async function refreshTeamPowerUI() {
     showEndTeamMessage();
   }
 
+  const BOT_HOSTED_ROOM_TARGET = 2;
+
+  function isAvailableBotHostedRoom(roomData){
+    if(!roomData || roomData.status!=="lobby" || roomData.botHosted!==true) return false;
+    const hostPlayer=roomData.players?.[roomData.hostUid];
+    const hasHumanHost=!!hostPlayer && !hostPlayer.bot;
+    const soloActive=Object.values(roomData.soloMode||{}).some(v=>v===true);
+    return !hasHumanHost && !soloActive;
+  }
+
+  async function createBotHostedRoom(){
+    const now=Date.now();
+    for(let attempt=0;attempt<16;attempt++){
+      const code=randomCode();
+      const hostUid=`bot_host_${code}`;
+      const rivalOneUid=`bot_rival_${code}_1`;
+      const rivalTwoUid=`bot_rival_${code}_2`;
+      const rivalNames=[...botNames].sort(()=>Math.random()-.5);
+      const roomData={
+        hostUid,
+        hostType:"bot",
+        hostName:"Chaos Bot",
+        botHosted:true,
+        roomKind:"bot-hosted",
+        status:"lobby",
+        round:1,
+        predictionMode:"optional",
+        createdAt:now,
+        updatedAt:now,
+        players:{
+          [hostUid]:{name:"Chaos Bot",host:true,bot:true,score:0,joinedAt:now,botRole:"host"},
+          [rivalOneUid]:{name:rivalNames[0],host:false,bot:true,score:0,joinedAt:now},
+          [rivalTwoUid]:{name:rivalNames[1],host:false,bot:true,score:0,joinedAt:now}
+        }
+      };
+      const result=await runTransaction(ref(db,`rooms/${code}`),current=>{
+        if(current!==null) return;
+        return roomData;
+      },{applyLocally:false});
+      if(result.committed) return code;
+    }
+    throw new Error("Could not create a bot-hosted room.");
+  }
+
+  async function ensureBotHostedRooms(){
+    const snap=await get(ref(db,"rooms"));
+    const all=snap.exists()?snap.val():{};
+    const available=Object.values(all).filter(isAvailableBotHostedRoom).length;
+    const missing=Math.max(0,BOT_HOSTED_ROOM_TARGET-available);
+    for(let i=0;i<missing;i++) await createBotHostedRoom();
+  }
+
   async function loadOpenRooms() {
     const wrap=$("openRooms");
     if(!wrap) return;
     wrap.innerHTML='<div class="rule-card"><span>Looking for open rooms…</span></div>';
     try {
       await ensureSignedIn();
+      // Keep two shared bot-hosted rooms available. The first human to join
+      // takes over the host controls; the bots remain as computer players.
+      await ensureBotHostedRooms();
       const snap=await get(ref(db,"rooms"));
       const all=snap.exists()?snap.val():{};
       const rooms=Object.entries(all)
         .filter(([code,r])=>{
           if(!r || r.status!=="lobby") return false;
-          // Solo Mode rooms are private to the solo player and should not
-          // appear as joinable rooms.
           const soloActive=Object.values(r.soloMode||{}).some(v=>v===true);
-          return !soloActive;
+          if(soloActive) return false;
+          const roomPlayers=Object.values(r.players||{});
+          const humanPlayers=roomPlayers.filter(p=>!p.bot);
+          const hostPlayer=r.players?.[r.hostUid];
+          const botHosted=r.botHosted===true && (!hostPlayer || hostPlayer.bot);
+          return roomPlayers.length<8 && (humanPlayers.length>0 || botHosted);
         })
         .map(([code,r])=>{
-          const realPlayers=Object.values(r.players||{}).filter(p=>!p.bot);
-          return {code,count:realPlayers.length,createdAt:Number(r.createdAt||0)};
+          const roomPlayers=Object.values(r.players||{});
+          const humanPlayers=roomPlayers.filter(p=>!p.bot);
+          const botPlayers=roomPlayers.filter(p=>p.bot);
+          const hostPlayer=r.players?.[r.hostUid];
+          const botHosted=r.botHosted===true && (!hostPlayer || hostPlayer.bot);
+          const humanHost=hostPlayer && !hostPlayer.bot ? hostPlayer : humanPlayers.find(p=>p.host);
+          return {
+            code,
+            botHosted,
+            humanCount:humanPlayers.length,
+            botCount:botPlayers.length,
+            hostName:humanHost?.name || r.hostName || "Another player",
+            createdAt:Number(r.createdAt||0)
+          };
         })
-        .filter(r=>r.count>0 && r.count<8)
-        .sort((a,b)=>b.createdAt-a.createdAt)
+        .sort((a,b)=>Number(b.botHosted)-Number(a.botHosted) || b.createdAt-a.createdAt)
         .slice(0,12);
 
       if(!rooms.length){
@@ -6215,8 +6292,10 @@ async function refreshTeamPowerUI() {
 
       wrap.innerHTML=rooms.map(r=>`
         <button class="predict open-room-btn" data-room="${r.code}" style="width:100%;text-align:left">
-          <b>Room ${escapeHtml(r.code)}</b>
-          <small>${r.count} ${r.count===1?"player":"players"} waiting · tap to join</small>
+          <b>${r.botHosted?"🤖 Chaos Bot's Room":`Room ${escapeHtml(r.code)}`}</b>
+          <small>${r.botHosted
+            ? `Room ${escapeHtml(r.code)} · ${r.botCount} computer players ready · join to take over as host`
+            : `Hosted by ${escapeHtml(r.hostName)} · ${r.humanCount} ${r.humanCount===1?"human player":"human players"} waiting · tap to join`}</small>
         </button>`).join("");
 
       wrap.querySelectorAll(".open-room-btn").forEach(btn=>{
@@ -6243,6 +6322,20 @@ async function refreshTeamPowerUI() {
       if(soloActive && !alreadyMember){
         return toast("🎯 Solo Mode active — this room can't accept other players. Choose another room or create a new game.");
       }
+      // If this account is already in the room, reconnect to its lobby instead
+      // of writing over its existing player record. This is especially
+      // important when the host taps their own room on the same browser.
+      if(alreadyMember){
+        room=code;
+        selectedUsername=data.players[user.uid].name||selectedUsername;
+        isHost=data.hostUid===user.uid || data.players[user.uid]?.host===true;
+        onlineRoom=true;
+        rememberRoom(code);
+        listenToRoom(code);
+        show("lobby");
+        toast("You're already in this room.");
+        return;
+      }
       const count = data.players ? Object.keys(data.players).length : 0;
       if (!data.players?.[user.uid] && count >= 8) return toast("That room is full.");
       const requestedName = selectedUsername;
@@ -6254,16 +6347,25 @@ async function refreshTeamPowerUI() {
         uid === data.hostUid && p && !p.bot
       );
       const claimHost = !validHumanHost || data.hostUid === user.uid;
-
-      await set(ref(db, `rooms/${code}/players/${user.uid}`), {
-        name:assignedName, host:claimHost, bot:false, score:0, joinedAt:Date.now()
-      });
-      if (claimHost && data.hostUid !== user.uid) {
-        await update(ref(db, `rooms/${code}`), {
-          hostUid:user.uid,
-          updatedAt:Date.now()
+      const joinedAt=Date.now();
+      const roomUpdates={
+        [`players/${user.uid}`]:{
+          name:assignedName, host:claimHost, bot:false, score:0, joinedAt
+        },
+        updatedAt:joinedAt
+      };
+      if(claimHost){
+        // Transfer the HOST marker away from a bot placeholder so only the
+        // first real player is shown as host after taking over the room.
+        existingPlayers.forEach(([uid,p])=>{
+          if(uid!==user.uid && p?.bot && p.host) roomUpdates[`players/${uid}/host`]=false;
         });
+        roomUpdates.hostUid=user.uid;
+        roomUpdates.hostType="human";
+        roomUpdates.hostName=assignedName;
+        roomUpdates.botHosted=false;
       }
+      await update(roomRef,roomUpdates);
       if (assignedName !== requestedName) {
         setTimeout(() => toast(`${requestedName} was already taken. You're playing as ${assignedName}.`), 250);
       }
