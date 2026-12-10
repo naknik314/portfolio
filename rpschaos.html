@@ -812,7 +812,7 @@ button:focus-visible, input:focus-visible { outline: 3px solid var(--pink); outl
 import { initializeApp } from "https://www.gstatic.com/firebasejs/12.4.0/firebase-app.js";
 import { getAuth, signInAnonymously, onAuthStateChanged, setPersistence, browserLocalPersistence } from "https://www.gstatic.com/firebasejs/12.4.0/firebase-auth.js";
 import { initializeAppCheck, ReCaptchaEnterpriseProvider } from "https://www.gstatic.com/firebasejs/12.4.0/firebase-app-check.js";
-import { getDatabase, ref, set, get, update, remove, onValue, runTransaction } from "https://www.gstatic.com/firebasejs/12.4.0/firebase-database.js";
+import { getDatabase, ref, set, get, update, remove, onValue, onDisconnect, runTransaction } from "https://www.gstatic.com/firebasejs/12.4.0/firebase-database.js";
 
 const firebaseConfig = {
   apiKey: "AIzaSyBv4Fkg64WgZlLIUg_hKYZ3EP4bsUlAuO0",
@@ -941,6 +941,14 @@ const db = getDatabase(firebaseApp);
   };
   let players = [], room = "", round = 1, selectedMove = null, targetId = null, predictedMove = null, timerInt = null, deadline = 0, selectedUsername = "", teamPowerArmed = false, activeTeamPower = null, scissorsTargetUid = null;
   let currentUser = null, roomUnsubscribe = null, isHost = false, onlineRoom = false;
+  // Each browser tab gets its own RTDB presence key, even when multiple tabs
+  // share the same anonymous Firebase user.
+  const roomPresenceSessionId = `tab_${Date.now().toString(36)}_${Math.random().toString(36).slice(2,10)}`;
+  let roomPresenceRoom = "", roomPresenceUnsubscribe = null;
+  let roomPresenceHeartbeat = null, roomPresenceGeneration = 0, roomPresenceConnected = false;
+  const ROOM_PRESENCE_HEARTBEAT_MS = 60 * 1000;
+  const ROOM_PRESENCE_FRESH_MS = 12 * 60 * 1000;
+  const ABANDONED_ROOM_AFTER_MS = 15 * 60 * 1000;
   let quickDrawRound = null, quickDrawTimer = null, quickDrawIndex = 0;
   let predictionMode = "optional"; // required = competitive, optional = casual with a 0-point score floor
   let soloModeActive = false;
@@ -1535,15 +1543,101 @@ const db = getDatabase(firebaseApp);
     }
   }
 
+  async function writeRoomPresence(code, generation) {
+    if (!currentUser || !code || generation !== roomPresenceGeneration) return;
+    const uid=currentUser.uid;
+    const presenceRef=ref(db,`rooms/${code}/presence/${uid}/${roomPresenceSessionId}`);
+    const roomRef=ref(db,`rooms/${code}`);
+    const now=Date.now();
+    try {
+      // Register server-side cleanup before publishing this tab as connected.
+      await onDisconnect(presenceRef).remove();
+      if(generation!==roomPresenceGeneration) {
+        await onDisconnect(presenceRef).cancel().catch(()=>{});
+        return;
+      }
+      await set(presenceRef,{connectedAt:now,lastSeenAt:now});
+      await update(roomRef,{presenceEnabled:true,lastHumanSeenAt:now});
+    } catch(error) {
+      // The room-level heartbeat below remains a fallback for databases whose
+      // rules do not yet permit the optional per-tab presence child.
+      console.warn("Room presence registration failed; using activity heartbeat:",error);
+    }
+    if(generation!==roomPresenceGeneration) return;
+    if(roomPresenceHeartbeat) clearInterval(roomPresenceHeartbeat);
+    roomPresenceHeartbeat=setInterval(async()=>{
+      if(generation!==roomPresenceGeneration || !currentUser) return;
+      const heartbeatAt=Date.now();
+      try {
+        await Promise.all([
+          update(presenceRef,{lastSeenAt:heartbeatAt}).catch(()=>{}),
+          update(roomRef,{lastHumanSeenAt:heartbeatAt}).catch(()=>{})
+        ]);
+      } catch(error) {
+        console.warn("Room activity heartbeat failed:",error);
+      }
+    },ROOM_PRESENCE_HEARTBEAT_MS);
+  }
+
+  function startRoomPresence(code) {
+    if(!currentUser || !code) return;
+    if(roomPresenceRoom===code && roomPresenceUnsubscribe) return;
+    if(roomPresenceRoom && roomPresenceRoom!==code) void stopRoomPresence(true);
+    roomPresenceRoom=code;
+    const generation=++roomPresenceGeneration;
+    roomPresenceConnected=false;
+    roomPresenceUnsubscribe=onValue(ref(db,".info/connected"),snapshot=>{
+      const connected=snapshot.val()===true;
+      if(generation!==roomPresenceGeneration) return;
+      if(connected && !roomPresenceConnected){
+        roomPresenceConnected=true;
+        void writeRoomPresence(code,generation);
+      }else if(!connected){
+        roomPresenceConnected=false;
+        if(roomPresenceHeartbeat){clearInterval(roomPresenceHeartbeat);roomPresenceHeartbeat=null;}
+        // Firebase executes the already-registered onDisconnect removal.
+      }
+    },error=>console.warn("Room connection monitor failed:",error));
+  }
+
+  async function stopRoomPresence(removeRecord=true) {
+    const oldRoom=roomPresenceRoom;
+    const oldGeneration=roomPresenceGeneration;
+    ++roomPresenceGeneration;
+    if(roomPresenceUnsubscribe){roomPresenceUnsubscribe();roomPresenceUnsubscribe=null;}
+    if(roomPresenceHeartbeat){clearInterval(roomPresenceHeartbeat);roomPresenceHeartbeat=null;}
+    roomPresenceRoom="";
+    roomPresenceConnected=false;
+    if(removeRecord && oldRoom && currentUser){
+      const presenceRef=ref(db,`rooms/${oldRoom}/presence/${currentUser.uid}/${roomPresenceSessionId}`);
+      try{await onDisconnect(presenceRef).cancel();}catch(_){/* Room may already be gone. */}
+      try{await remove(presenceRef);}catch(error){console.warn("Could not clear room presence:",error);}
+    }
+    return oldGeneration;
+  }
+
   function listenToRoom(code) {
+    if(roomPresenceRoom && roomPresenceRoom!==code) void stopRoomPresence(true);
+    startRoomPresence(code);
     if (roomUnsubscribe) roomUnsubscribe();
+    let lastRoomUiSnapshot=null;
     roomUnsubscribe = onValue(ref(db, `rooms/${code}`), snapshot => {
       if (!snapshot.exists()) {
+        void stopRoomPresence(true);
         forgetRoom();
         if (onlineRoom) { onlineRoom=false; toast("This room was closed."); show("home"); }
         return;
       }
       const data = snapshot.val();
+      // Presence heartbeats update only these metadata fields. Ignore those
+      // snapshots so the lobby/game UI does not rerender every minute.
+      const uiData={...data};
+      delete uiData.presence;
+      delete uiData.presenceEnabled;
+      delete uiData.lastHumanSeenAt;
+      const uiSnapshot=JSON.stringify(uiData);
+      if(uiSnapshot===lastRoomUiSnapshot) return;
+      lastRoomUiSnapshot=uiSnapshot;
       players = Object.entries(data.players || {}).map(([uid,p]) => playerFromFirebase(uid,p));
       players.sort((a,b) => Number(b.host)-Number(a.host));
       room = code;
@@ -1649,6 +1743,7 @@ const db = getDatabase(firebaseApp);
 
   async function createRoom() {
     // Starting a new game must never be blocked by a stale/lost previous room.
+    await stopRoomPresence(true);
     if(roomUnsubscribe){ roomUnsubscribe(); roomUnsubscribe=null; }
     forgetRoom();
     onlineRoom=false;
@@ -1664,6 +1759,7 @@ const db = getDatabase(firebaseApp);
       await set(ref(db, `rooms/${room}`), {
         hostUid:user.uid, hostType:"human", hostName:selectedUsername, botHosted:false,
         status:"lobby", round:1, predictionMode:"optional", createdAt:now, updatedAt:now,
+        presenceEnabled:true,lastHumanSeenAt:now,
         players:{[user.uid]:{name:selectedUsername,host:true,bot:false,score:0,joinedAt:now}}
       });
       isHost = true;
@@ -6236,11 +6332,69 @@ async function refreshTeamPowerUI() {
     throw new Error("Could not create a bot-hosted room.");
   }
 
+  function hasFreshHumanPresence(roomData, now=Date.now()){
+    const playersData=roomData?.players||{};
+    const presenceData=roomData?.presence||{};
+    return Object.entries(presenceData).some(([uid,connections])=>{
+      const player=playersData[uid];
+      if(!player || player.bot) return false;
+      return Object.values(connections||{}).some(connection=>{
+        const lastSeen=Number(connection?.lastSeenAt||0);
+        return lastSeen>0 && now-lastSeen<=ROOM_PRESENCE_FRESH_MS;
+      });
+    });
+  }
+
+  async function cleanupAbandonedRooms(roomDataByCode){
+    const now=Date.now();
+    for(const [code,roomData] of Object.entries(roomDataByCode||{})){
+      if(!roomData || roomData.status!=="lobby") continue;
+      // Empty Chaos Bot rooms are a reusable public pool, not abandoned rooms.
+      if(isAvailableBotHostedRoom(roomData)) continue;
+      const lastHumanSeen=Number(roomData.lastHumanSeenAt||roomData.updatedAt||roomData.createdAt||0);
+      if(!lastHumanSeen || now-lastHumanSeen<ABANDONED_ROOM_AFTER_MS) continue;
+      try{
+        await runTransaction(ref(db,`rooms/${code}`),current=>{
+          if(!current || current.status!=="lobby") return;
+          if(isAvailableBotHostedRoom(current)) return;
+          const txNow=Date.now();
+          if(hasFreshHumanPresence(current,txNow)) return;
+          const recentHumanJoin=Object.values(current.players||{}).some(player=>
+            player && !player.bot && Number(player.joinedAt||0)>txNow-ABANDONED_ROOM_AFTER_MS
+          );
+          if(recentHumanJoin) return;
+          const lastSeen=Number(current.lastHumanSeenAt||current.updatedAt||current.createdAt||0);
+          if(!lastSeen || txNow-lastSeen<ABANDONED_ROOM_AFTER_MS) return;
+          // Returning null deletes the stale lobby atomically, so a room that
+          // receives a new player or heartbeat during cleanup is preserved.
+          return null;
+        },{applyLocally:false});
+      }catch(error){
+        console.warn(`Could not clean up abandoned room ${code}:`,error);
+      }
+    }
+  }
+
   async function ensureBotHostedRooms(){
-    const snap=await get(ref(db,"rooms"));
-    const all=snap.exists()?snap.val():{};
-    const available=Object.values(all).filter(isAvailableBotHostedRoom).length;
-    const missing=Math.max(0,BOT_HOSTED_ROOM_TARGET-available);
+    let snap=await get(ref(db,"rooms"));
+    let all=snap.exists()?snap.val():{};
+    await cleanupAbandonedRooms(all);
+    snap=await get(ref(db,"rooms"));
+    all=snap.exists()?snap.val():{};
+    const availableEntries=Object.entries(all)
+      .filter(([,data])=>isAvailableBotHostedRoom(data))
+      .sort((a,b)=>Number(a[1]?.createdAt||0)-Number(b[1]?.createdAt||0));
+    // Keep exactly the target number of idle public bot rooms. Any extras are
+    // removed transactionally only if they are still empty bot-hosted rooms.
+    for(const [code] of availableEntries.slice(BOT_HOSTED_ROOM_TARGET)){
+      try{
+        await runTransaction(ref(db,`rooms/${code}`),current=>{
+          if(isAvailableBotHostedRoom(current)) return null;
+          return;
+        },{applyLocally:false});
+      }catch(error){console.warn(`Could not remove duplicate bot room ${code}:`,error);}
+    }
+    const missing=Math.max(0,BOT_HOSTED_ROOM_TARGET-Math.min(availableEntries.length,BOT_HOSTED_ROOM_TARGET));
     for(let i=0;i<missing;i++) await createBotHostedRoom();
   }
 
@@ -6352,7 +6506,9 @@ async function refreshTeamPowerUI() {
         [`players/${user.uid}`]:{
           name:assignedName, host:claimHost, bot:false, score:0, joinedAt
         },
-        updatedAt:joinedAt
+        updatedAt:joinedAt,
+        lastHumanSeenAt:joinedAt,
+        presenceEnabled:true
       };
       if(claimHost){
         // Transfer the HOST marker away from a bot placeholder so only the
@@ -6383,6 +6539,7 @@ async function refreshTeamPowerUI() {
 
   async function leaveOnlineRoom() {
     clearInterval(timerInt);
+    await stopRoomPresence(true);
     if (onlineRoom && room && currentUser) {
       try {
         if (isHost) await remove(ref(db, `rooms/${room}`));
@@ -6492,6 +6649,7 @@ async function refreshTeamPowerUI() {
 
   $("createBtn").onclick = async ()=>{
     gameGuideOpenedFromLobby=false;
+    await stopRoomPresence(true);
     if(roomUnsubscribe){ roomUnsubscribe(); roomUnsubscribe=null; }
     forgetRoom();
     onlineRoom=false;
