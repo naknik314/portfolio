@@ -846,6 +846,24 @@ const db = getDatabase(firebaseApp);
 (() => {
   const $ = id => document.getElementById(id);
   const screens = ["reconnecting","home","newGameGuide","openRoomsScreen","lobby","chaosPoints","game","stats","end","teamBio"];
+  let openRoomsAutoRefreshTimer=null;
+  let openRoomsLoadInFlight=false;
+  function stopOpenRoomsAutoRefresh(){
+    if(openRoomsAutoRefreshTimer){clearInterval(openRoomsAutoRefreshTimer);openRoomsAutoRefreshTimer=null;}
+  }
+  function startOpenRoomsAutoRefresh(){
+    stopOpenRoomsAutoRefresh();
+    void loadOpenRooms(true);
+    openRoomsAutoRefreshTimer=setInterval(()=>{
+      const screen=$("openRoomsScreen");
+      if(!screen || screen.classList.contains("hidden")){
+        stopOpenRoomsAutoRefresh();
+        return;
+      }
+      // Re-run cleanup and refresh the list while the player is browsing rooms.
+      void loadOpenRooms(false);
+    },60*1000);
+  }
   const hands = {rock:"✊",paper:"✋",scissors:"✌️"};
   const moves = Object.keys(hands);
 
@@ -1001,6 +1019,7 @@ const db = getDatabase(firebaseApp);
   function rememberedRoom(){ try{ return String(localStorage.getItem(LAST_ROOM_KEY)||"").trim().toUpperCase(); }catch(e){ return ""; } }
   // Player membership is removed only by the Leave action, not by temporary network disconnects.
   function show(id) {
+    if(id!=="openRoomsScreen") stopOpenRoomsAutoRefresh();
     screens.forEach(s => $(s).classList.toggle("hidden",s !== id));
     const headerPlayer=$("headerPlayingAs");
     if(headerPlayer){
@@ -6291,18 +6310,11 @@ async function refreshTeamPowerUI() {
   const BOT_HOSTED_ROOM_TARGET = 2;
 
   function isAvailableBotHostedRoom(roomData){
-    if(!roomData || roomData.status!=="lobby" || roomData.botHosted!==true || roomData.hostType!=="bot") return false;
+    if(!roomData || roomData.status!=="lobby" || roomData.botHosted!==true) return false;
     const hostPlayer=roomData.players?.[roomData.hostUid];
     const hasHumanHost=!!hostPlayer && !hostPlayer.bot;
     const soloActive=Object.values(roomData.soloMode||{}).some(v=>v===true);
     return !hasHumanHost && !soloActive;
-  }
-
-  // Rooms created before explicit host metadata was introduced are legacy
-  // rooms, not proof of a human-created room. They must not be mistaken for
-  // real public human lobbies or allowed to accumulate forever.
-  function isLegacyUnclassifiedRoom(roomData){
-    return !!roomData && roomData.hostType!=="human" && roomData.hostType!=="bot" && roomData.botHosted!==true;
   }
 
   async function createBotHostedRoom(){
@@ -6354,46 +6366,21 @@ async function refreshTeamPowerUI() {
 
   async function cleanupAbandonedRooms(roomDataByCode){
     const now=Date.now();
+    const cleanableStatuses=new Set(["lobby","playing","finished"]);
     for(const [code,roomData] of Object.entries(roomDataByCode||{})){
-      if(!roomData) continue;
-      // Empty, explicitly marked Chaos Bot rooms are a reusable public pool.
+      // Finished and abandoned in-progress games also need cleanup; previously
+      // only lobby rooms were considered, leaving old games stuck forever.
+      if(!roomData || !cleanableStatuses.has(String(roomData.status||""))) continue;
+      // Empty Chaos Bot rooms are a reusable public pool, not abandoned rooms.
       if(isAvailableBotHostedRoom(roomData)) continue;
-
-      const legacyUnclassified=isLegacyUnclassifiedRoom(roomData);
-      if(!legacyUnclassified && roomData.status!=="lobby") continue;
-
-      // Pre-update rooms have no trustworthy host identity. Do not label them
-      // as human rooms based on an old player record. Keep one only when a
-      // current human connection or a recent human heartbeat proves it is live.
-      if(legacyUnclassified){
-        const lastHumanSeen=Number(roomData.lastHumanSeenAt||0);
-        const hasRecentHumanActivity=lastHumanSeen>0 && now-lastHumanSeen<ABANDONED_ROOM_AFTER_MS;
-        if(hasFreshHumanPresence(roomData,now) || hasRecentHumanActivity) continue;
-        try{
-          await runTransaction(ref(db,`rooms/${code}`),current=>{
-            if(!current || !isLegacyUnclassifiedRoom(current)) return;
-            if(isAvailableBotHostedRoom(current)) return;
-            const txNow=Date.now();
-            if(hasFreshHumanPresence(current,txNow)) return;
-            const latestHumanSeen=Number(current.lastHumanSeenAt||0);
-            if(latestHumanSeen>0 && txNow-latestHumanSeen<ABANDONED_ROOM_AFTER_MS) return;
-            // Legacy rooms without explicit host metadata are removed when no
-            // live human presence proves they are still in use.
-            return null;
-          },{applyLocally:false});
-        }catch(error){
-          console.warn(`Could not clean up legacy room ${code}:`,error);
-        }
-        continue;
-      }
-
       const lastHumanSeen=Number(roomData.lastHumanSeenAt||roomData.updatedAt||roomData.createdAt||0);
       if(!lastHumanSeen || now-lastHumanSeen<ABANDONED_ROOM_AFTER_MS) continue;
       try{
         await runTransaction(ref(db,`rooms/${code}`),current=>{
-          if(!current || current.status!=="lobby" || isLegacyUnclassifiedRoom(current)) return;
+          if(!current || !cleanableStatuses.has(String(current.status||""))) return;
           if(isAvailableBotHostedRoom(current)) return;
           const txNow=Date.now();
+          // A fresh per-tab presence record always protects a genuinely active room.
           if(hasFreshHumanPresence(current,txNow)) return;
           const recentHumanJoin=Object.values(current.players||{}).some(player=>
             player && !player.bot && Number(player.joinedAt||0)>txNow-ABANDONED_ROOM_AFTER_MS
@@ -6401,8 +6388,7 @@ async function refreshTeamPowerUI() {
           if(recentHumanJoin) return;
           const lastSeen=Number(current.lastHumanSeenAt||current.updatedAt||current.createdAt||0);
           if(!lastSeen || txNow-lastSeen<ABANDONED_ROOM_AFTER_MS) return;
-          // Returning null deletes the stale lobby atomically, so a room that
-          // receives a new player or heartbeat during cleanup is preserved.
+          // Delete atomically only after rechecking status, activity, and presence.
           return null;
         },{applyLocally:false});
       }catch(error){
@@ -6434,10 +6420,13 @@ async function refreshTeamPowerUI() {
     for(let i=0;i<missing;i++) await createBotHostedRoom();
   }
 
-  async function loadOpenRooms() {
+  async function loadOpenRooms(showLoading=true) {
     const wrap=$("openRooms");
-    if(!wrap) return;
-    wrap.innerHTML='<div class="rule-card"><span>Looking for open rooms…</span></div>';
+    if(!wrap || openRoomsLoadInFlight) return;
+    openRoomsLoadInFlight=true;
+    if(showLoading || !wrap.children.length){
+      wrap.innerHTML='<div class="rule-card"><span>Looking for open rooms…</span></div>';
+    }
     try {
       await ensureSignedIn();
       // Keep two shared bot-hosted rooms available. The first human to join
@@ -6494,6 +6483,8 @@ async function refreshTeamPowerUI() {
     } catch(e) {
       console.warn("Could not load open rooms",e);
       wrap.innerHTML='<div class="rule-card"><strong>Rooms unavailable</strong><span>Try refreshing in a moment.</span></div>';
+    } finally {
+      openRoomsLoadInFlight=false;
     }
   }
 
@@ -6721,12 +6712,12 @@ async function refreshTeamPowerUI() {
   $("addPlayer").onclick = addDemoPlayer;
   $("startBtn").onclick = startGame;
   $("leaveLobby").onclick = leaveOnlineRoom;
-  $("viewOpenRooms").onclick = async()=>{
+  $("viewOpenRooms").onclick = ()=>{
     show("openRoomsScreen");
-    await loadOpenRooms();
+    startOpenRoomsAutoRefresh();
   };
   $("backFromOpenRooms").onclick = ()=>show("home");
-  $("refreshRooms").onclick = loadOpenRooms;
+  $("refreshRooms").onclick = ()=>loadOpenRooms(true);
 
   $("rematch").onclick = async () => {
     if (!onlineRoom || !room) return toast("This game room is no longer active.");
