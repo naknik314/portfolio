@@ -6492,17 +6492,29 @@ async function refreshTeamPowerUI() {
               ? `Room ${escapeHtml(r.code)} · ${r.botCount} computer players ready · join to take over as host`
               : `Hosted by ${escapeHtml(r.hostName)} · ${r.humanCount} ${r.humanCount===1?"human player":"human players"} waiting · tap to join`}${r.stale?" · INACTIVE (15+ min)":""}</small>
           </button>
-          ${r.stale?`<button class="btn secondary open-room-delete" data-room="${r.code}" style="padding:9px 12px;white-space:nowrap;color:var(--danger,#ff7777);border-color:var(--danger,#ff7777)" title="Delete this stale room">🗑 Delete</button>`:""}
+          ${r.stale?`<button type="button" class="btn secondary open-room-delete" data-room="${r.code}" style="padding:9px 12px;white-space:nowrap;color:var(--danger,#ff7777);border-color:var(--danger,#ff7777)" title="Delete this stale room">🗑 Delete</button>`:""}
         </div>`).join("");
 
       wrap.querySelectorAll(".open-room-btn").forEach(btn=>{
         btn.onclick=()=>joinRoom(btn.dataset.room);
       });
       wrap.querySelectorAll(".open-room-delete").forEach(btn=>{
-        btn.onclick=event=>{
+        btn.addEventListener("click", async event=>{
+          event.preventDefault();
           event.stopPropagation();
-          void deleteStaleOpenRoom(btn.dataset.room);
-        };
+          if(btn.disabled) return;
+          btn.disabled=true;
+          const originalLabel=btn.textContent;
+          btn.textContent="Deleting…";
+          try {
+            await deleteStaleOpenRoom(btn.dataset.room);
+          } finally {
+            if(btn.isConnected){
+              btn.disabled=false;
+              btn.textContent=originalLabel;
+            }
+          }
+        });
       });
     } catch(e) {
       console.warn("Could not load open rooms",e);
