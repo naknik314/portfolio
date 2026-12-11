@@ -6363,24 +6363,44 @@ async function refreshTeamPowerUI() {
   async function deleteStaleOpenRoom(code){
     const roomCode=String(code||"").trim().toUpperCase();
     if(!roomCode) return;
-    const confirmed=confirm(`Delete stale room ${roomCode}? This permanently removes the room for everyone. Active rooms cannot be deleted with this button.`);
+    const confirmed=confirm(`Delete inactive room ${roomCode}? This permanently removes the room for everyone. Only inactive lobby rooms can be deleted here.`);
     if(!confirmed) return;
+    const roomRef=ref(db,`rooms/${roomCode}`);
     try{
-      await ensureSignedIn();
-      const result=await runTransaction(ref(db,`rooms/${roomCode}`),current=>{
-        if(!isStaleHumanLobbyRoom(current,Date.now())) return;
-        return null;
-      },{applyLocally:false});
-      if(!result.committed){
-        toast("That room is no longer stale or has become active. Refresh the list.");
+      const user=await ensureSignedIn();
+      if(!user) throw new Error("Sign-in is required before deleting a room.");
+      // Re-read immediately before deletion. A displayed INACTIVE label can be
+      // out of date, so never delete a room with a fresh human connection.
+      const latest=await get(roomRef);
+      if(!latest.exists()){
+        toast(`Room ${roomCode} is already gone.`);
         await loadOpenRooms();
         return;
       }
-      toast(`Stale room ${roomCode} deleted.`);
+      const current=latest.val();
+      if(current.status!=="lobby" || isAvailableBotHostedRoom(current) || hasFreshHumanPresence(current,Date.now())){
+        toast("This room is active now or is a protected Chaos Bot room. Refresh the list.");
+        await loadOpenRooms();
+        return;
+      }
+      const players=Object.values(current.players||{}).filter(player=>player && !player.bot);
+      const lastHumanSeen=Number(current.lastHumanSeenAt||current.updatedAt||current.createdAt||0);
+      const oldEnough=lastHumanSeen>0 && Date.now()-lastHumanSeen>=ABANDONED_ROOM_AFTER_MS;
+      const noRecentJoin=!players.some(player=>Number(player.joinedAt||0)>Date.now()-ABANDONED_ROOM_AFTER_MS);
+      if(!players.length || !oldEnough || !noRecentJoin){
+        toast("Room is not confirmed inactive yet. Refresh and try again after its inactivity period.");
+        await loadOpenRooms();
+        return;
+      }
+      await remove(roomRef);
+      const verify=await get(roomRef);
+      if(verify.exists()) throw new Error("Firebase still returns the room after the delete request.");
+      toast(`Inactive room ${roomCode} deleted.`);
       await loadOpenRooms();
     }catch(error){
-      console.error(`Could not manually delete stale room ${roomCode}:`,error);
-      toast("Couldn't delete that room. Check your connection and Firebase permissions.");
+      console.error(`Could not manually delete inactive room ${roomCode}:`,error);
+      const detail=error?.code ? ` (${error.code})` : "";
+      toast(`Delete failed${detail}. Check the browser console and Firebase rules/App Check.`);
     }
   }
 
